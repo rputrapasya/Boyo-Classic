@@ -1,0 +1,9 @@
+[Desktop Entry]
+Name=SNAKE CLASSIC
+Comment=Game ular klasik bergaya Nokia
+Exec=/home/btg/snake-game/snake-classic.sh
+Path=/home/btg/snake-game
+Icon=applications-games
+Terminal=false
+Type=Application
+Categories=Game;
