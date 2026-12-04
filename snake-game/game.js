@@ -399,8 +399,8 @@ const BOARD_KEY = 'boyoClassicLeaderboard';
 // ---------- Leaderboard online (Supabase) ----------
 // Isi dua nilai ini setelah membuat project Supabase (lihat panduan).
 // Selama masih kosong, game memakai leaderboard lokal seperti sebelumnya.
-const SUPABASE_URL = '';   // contoh: 'https://abcdxyzcompany.supabase.co'
-const SUPABASE_KEY = '';   // publishable key, contoh: 'sb_publishable_...'
+const SUPABASE_URL = 'https://kpepurhqrnqpgjyujtnl.supabase.co';
+const SUPABASE_KEY = 'sb_publishable_6lqcbPNPRIh4FtGLdS0h6g_uVkXJFIY';
 const ONLINE = !!(SUPABASE_URL && SUPABASE_KEY);
 const BOARD_FETCH_LIMIT = 50;   // jumlah baris yang diambil dari server
 const REFRESH_MS = 15000;       // perbarui leaderboard tiap 15 detik
