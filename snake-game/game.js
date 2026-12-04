@@ -485,6 +485,13 @@ const ONLINE = !!(SUPABASE_URL && SUPABASE_KEY);
 const BOARD_FETCH_LIMIT = 50;   // jumlah baris yang diambil dari server
 const REFRESH_MS = 15000;       // perbarui leaderboard tiap 15 detik
 
+// Login username + password (Supabase Auth memakai email, jadi username
+// diubah menjadi email internal: username@AUTH_EMAIL_DOMAIN)
+const AUTH_EMAIL_DOMAIN = 'boyoclassic-game.com';
+const SESSION_KEY = 'boyoClassicSession';
+const USERNAME_RE = /^[A-Za-z0-9_]{3,12}$/;
+const PASSWORD_MIN = 6;
+
 let highScore = Number(localStorage.getItem(HIGH_SCORE_KEY)) || 0;
 ui.highscore.textContent = highScore;
 
@@ -676,11 +683,15 @@ function recordScore(name, sc) {
   renderBoard();
 }
 
-// ---------- Sinkronisasi leaderboard dengan server ----------
+// ---------- Sinkronisasi leaderboard & login (Supabase) ----------
 
-let registered = false;     // true setelah pemain mengisi nama
+let registered = false;     // true setelah pemain login
 let refreshing = false;
 let statusEl = null;
+let session = null;         // { access_token, refresh_token, expires_at, user_id, username }
+let refreshPromise = null;
+let auth = null;            // elemen modal login (dibuat lewat JS)
+let authBusy = false;
 
 function setStatus(text, ok) {
   if (!ui.leaderboard) return;
@@ -697,6 +708,10 @@ function apiBase() {
   return SUPABASE_URL.replace(/\/+$/, '') + '/rest/v1';
 }
 
+function authBase() {
+  return SUPABASE_URL.replace(/\/+$/, '') + '/auth/v1';
+}
+
 function supaHeaders(withJson) {
   // Kunci baru (sb_publishable_...) hanya dikirim lewat header apikey.
   const h = { apikey: SUPABASE_KEY };
@@ -706,13 +721,140 @@ function supaHeaders(withJson) {
   return h;
 }
 
+// Header untuk permintaan atas nama pemain yang login
+function authHeaders(token, withJson) {
+  const h = { apikey: SUPABASE_KEY, Authorization: 'Bearer ' + token };
+  if (withJson) h['Content-Type'] = 'application/json';
+  return h;
+}
+
+// ---------- High score per akun ----------
+
+function highKey() {
+  return HIGH_SCORE_KEY + (ONLINE && registered ? ':' + userName.toLowerCase() : '');
+}
+
+function applyHighScore(remoteBest) {
+  const local = Number(localStorage.getItem(highKey())) || 0;
+  highScore = Math.max(local, Number(remoteBest) || 0);
+  ui.highscore.textContent = highScore;
+  try { localStorage.setItem(highKey(), String(highScore)); } catch (err) { /* abaikan */ }
+}
+
+// ---------- Sesi login ----------
+
+function loadSession() {
+  try {
+    const s = JSON.parse(localStorage.getItem(SESSION_KEY) || 'null');
+    if (s && s.access_token && s.refresh_token && s.user_id && s.username) return s;
+  } catch (err) { /* abaikan */ }
+  return null;
+}
+
+function persistSession() {
+  try {
+    if (session) localStorage.setItem(SESSION_KEY, JSON.stringify(session));
+    else localStorage.removeItem(SESSION_KEY);
+  } catch (err) { /* abaikan */ }
+}
+
+function storeSession(data, username) {
+  session = {
+    access_token: data.access_token,
+    refresh_token: data.refresh_token,
+    expires_at: data.expires_at || (Math.floor(Date.now() / 1000) + (data.expires_in || 3600)),
+    user_id: data.user && data.user.id,
+    username: username,
+  };
+  persistSession();
+}
+
+// Sesi tidak sah lagi: pemain perlu login ulang sebelum main berikutnya
+function expireSession() {
+  session = null;
+  registered = false;
+  persistSession();
+  setStatus('SESI BERAKHIR · masuk lagi untuk menyimpan skor', false);
+}
+
+// Panggil endpoint Auth Supabase
+async function authCall(path, body) {
+  let res;
+  try {
+    res = await fetch(authBase() + path, {
+      method: 'POST',
+      headers: supaHeaders(true),
+      body: JSON.stringify(body),
+    });
+  } catch (e) {
+    const err = new Error('network');
+    err.code = 'network';
+    throw err;
+  }
+  let data = null;
+  try { data = await res.json(); } catch (e) { /* tubuh kosong */ }
+  if (!res.ok) {
+    const err = new Error((data && (data.msg || data.message || data.error_description)) || 'HTTP ' + res.status);
+    err.code = (data && (data.error_code || data.code)) || '';
+    err.status = res.status;
+    throw err;
+  }
+  return data;
+}
+
+// Token akses yang masih berlaku (diperbarui otomatis jika hampir habis)
+async function getToken() {
+  if (!session) return null;
+  if (session.expires_at - Date.now() / 1000 > 60) return session.access_token;
+
+  if (!refreshPromise) {
+    refreshPromise = (async () => {
+      try {
+        const data = await authCall('/token?grant_type=refresh_token', {
+          refresh_token: session.refresh_token,
+        });
+        storeSession(data, session.username);
+        return session.access_token;
+      } catch (err) {
+        // Gangguan sementara (offline / server sibuk): coba pakai token lama
+        if (err.code === 'network' || !err.status || err.status >= 500 || err.status === 429) {
+          return session ? session.access_token : null;
+        }
+        expireSession(); // token ditolak: harus login ulang
+        return null;
+      } finally {
+        refreshPromise = null;
+      }
+    })();
+  }
+  return refreshPromise;
+}
+
+// Profil pemain yang sedang login: { username, best_score } atau null
+async function fetchMyProfile() {
+  try {
+    const token = await getToken();
+    if (!token) return null;
+    const res = await fetch(
+      apiBase() + '/players?select=username,best_score&user_id=eq.' + encodeURIComponent(session.user_id),
+      { headers: authHeaders(token, false) });
+    if (!res.ok) return null;
+    const rows = await res.json();
+    return Array.isArray(rows) && rows[0] ? rows[0] : null;
+  } catch (err) {
+    return null;
+  }
+}
+
+// ---------- Leaderboard dari server ----------
+
 // Ambil leaderboard global. allowResync: kirim ulang skor lokal yang belum
 // sampai ke server (mis. saat tadi sedang offline).
 async function refreshBoard(allowResync) {
   if (!ONLINE || refreshing) return;
   refreshing = true;
   try {
-    const url = apiBase() + '/scores?select=name,score&order=score.desc,name.asc&limit=' +
+    const url = apiBase() + '/players?select=username,best_score&order=best_score.desc,username.asc&limit=' +
       BOARD_FETCH_LIMIT;
     const res = await fetch(url, { headers: supaHeaders(false) });
     if (!res.ok) throw new Error('HTTP ' + res.status);
@@ -720,8 +862,8 @@ async function refreshBoard(allowResync) {
     if (!Array.isArray(rows)) throw new Error('format tidak dikenal');
 
     let next = sortBoard(rows
-      .filter(e => e && typeof e.name === 'string' && Number.isFinite(Number(e.score)))
-      .map(e => ({ name: e.name.slice(0, NAME_MAX), score: Number(e.score) })));
+      .filter(e => e && typeof e.username === 'string' && Number.isFinite(Number(e.best_score)))
+      .map(e => ({ name: e.username.slice(0, NAME_MAX), score: Number(e.best_score) })));
 
     // Skor pemain aktif yang belum terkirim tetap tampil
     if (registered) {
@@ -729,9 +871,8 @@ async function refreshBoard(allowResync) {
       const mine = board.find(e => e.name.toLowerCase() === key);
       const remoteMine = next.find(e => e.name.toLowerCase() === key);
       if (mine) next = upsertScore(next, userName, mine.score);
-      if (allowResync && state !== 'playing' && mine &&
-          (!remoteMine || mine.score > remoteMine.score)) {
-        submitRemote(userName, mine.score);
+      if (allowResync && state !== 'playing' && mine && remoteMine && mine.score > remoteMine.score) {
+        submitRemote(mine.score);
       }
     }
 
@@ -746,20 +887,206 @@ async function refreshBoard(allowResync) {
   }
 }
 
-// Kirim skor ke server (server hanya menyimpan skor terbaik per nama)
-async function submitRemote(name, sc) {
-  if (!ONLINE) return;
+// Kirim skor ke server atas nama akun yang login (server hanya menyimpan skor terbaik)
+async function submitRemote(sc) {
+  if (!ONLINE || !session) return;
   try {
+    const token = await getToken();
+    if (!token) throw new Error('tidak ada sesi');
     const res = await fetch(apiBase() + '/rpc/submit_score', {
       method: 'POST',
-      headers: supaHeaders(true),
-      body: JSON.stringify({ p_name: name, p_score: sc }),
+      headers: authHeaders(token, true),
+      body: JSON.stringify({ p_score: sc }),
       keepalive: true,
     });
     if (!res.ok) throw new Error('HTTP ' + res.status);
     refreshBoard(false);
   } catch (err) {
-    setStatus('OFFLINE · skor akan dikirim ulang nanti', false);
+    if (session) setStatus('OFFLINE · skor akan dikirim ulang nanti', false);
+  }
+}
+
+// ---------- Modal login / daftar (dibuat lewat JS, tanpa ubah HTML) ----------
+
+function authErrorText(err) {
+  const c = err.code || '';
+  if (c === 'network') return 'Tidak bisa terhubung ke server. Cek internet.';
+  if (c === 'invalid_credentials' || /invalid login/i.test(err.message)) return 'Username atau password salah.';
+  if (c === 'user_already_exists' || /already registered/i.test(err.message)) return 'Username sudah dipakai, coba yang lain.';
+  if (c === 'weak_password') return 'Password terlalu lemah. Pakai minimal ' + PASSWORD_MIN + ' karakter.';
+  if (c === 'email_address_invalid') return 'Server menolak username ini. Ubah AUTH_EMAIL_DOMAIN di game.js.';
+  if (c === 'signup_disabled') return 'Pendaftaran dimatikan di Supabase.';
+  if (c === 'confirm_required') return 'Konfirmasi email masih aktif. Matikan "Confirm email" di Supabase.';
+  if (c === 'over_request_rate_limit' || err.status === 429) return 'Terlalu banyak percobaan. Tunggu sebentar lalu coba lagi.';
+  return 'Gagal: ' + err.message;
+}
+
+function setAuthMsg(text, info) {
+  auth.msg.textContent = text || '';
+  auth.msg.style.color = info ? '#7fbf95' : '#ffb3bc';
+}
+
+function buildAuthModal() {
+  const el = (tag, cls) => {
+    const e = document.createElement(tag);
+    if (cls) e.className = cls;
+    return e;
+  };
+
+  const overlay = el('div', 'modal-overlay hidden');
+  overlay.id = 'auth-modal';
+  const box = el('div', 'modal');
+
+  const kicker = el('div', 'modal-kicker');
+  const title = el('h2', 'modal-title');
+
+  const note = el('div');
+  note.style.cssText = 'font-size:11px;line-height:1.5;color:#7fbf95;margin-bottom:12px;';
+  note.textContent = 'Username 3–12 karakter (huruf, angka, _). Password minimal ' + PASSWORD_MIN +
+    ' karakter. Catat passwordmu: tidak bisa dipulihkan jika lupa.';
+
+  const user = el('input');
+  user.type = 'text';
+  user.placeholder = 'Username';
+  user.maxLength = NAME_MAX;
+  user.autocomplete = 'username';
+  user.spellcheck = false;
+
+  const pass = el('input');
+  pass.type = 'password';
+  pass.placeholder = 'Password';
+  pass.autocomplete = 'current-password';
+
+  const msg = el('div');
+  msg.style.cssText = 'min-height:18px;font-size:12px;margin:-6px 0 12px;';
+
+  const primary = el('button');
+  primary.type = 'button';
+
+  const switchBtn = el('button');
+  switchBtn.type = 'button';
+  // Gaya inline agar tidak memakai gaya tombol besar global
+  switchBtn.style.cssText =
+    'display:block;margin:14px auto 0;padding:4px;font-size:12px;letter-spacing:0;' +
+    'text-transform:none;background:transparent;color:#7fbf95;border:none;box-shadow:none;' +
+    'text-decoration:underline;font-weight:normal;';
+
+  box.append(kicker, title, note, user, pass, msg, primary, switchBtn);
+  overlay.appendChild(box);
+  document.body.appendChild(overlay);
+
+  auth = { overlay, kicker, title, note, user, pass, msg, primary, switchBtn, mode: 'login' };
+
+  primary.addEventListener('click', submitAuth);
+  [user, pass].forEach((inp) => inp.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      submitAuth();
+    }
+  }));
+  switchBtn.addEventListener('click', () => {
+    if (auth.mode === 'welcome') logout();
+    else openAuthModal(auth.mode === 'login' ? 'register' : 'login');
+  });
+}
+
+function renderAuth() {
+  const m = auth.mode;
+  const welcome = m === 'welcome';
+  auth.user.style.display = welcome ? 'none' : '';
+  auth.pass.style.display = welcome ? 'none' : '';
+  auth.note.style.display = m === 'register' ? '' : 'none';
+  auth.kicker.textContent = welcome ? 'SELAMAT DATANG KEMBALI' : 'BOYO CLASSIC';
+  auth.title.textContent = welcome ? 'HALO, ' + userName.toUpperCase() : (m === 'login' ? 'MASUK' : 'DAFTAR');
+  auth.primary.textContent = welcome ? 'MAIN' : (m === 'login' ? 'MASUK' : 'DAFTAR');
+  auth.switchBtn.textContent = welcome
+    ? 'Bukan kamu? Ganti akun'
+    : (m === 'login' ? 'Belum punya akun? Daftar' : 'Sudah punya akun? Masuk');
+  auth.pass.autocomplete = m === 'register' ? 'new-password' : 'current-password';
+  setAuthMsg('');
+}
+
+function openAuthModal(mode) {
+  state = 'login';
+  hideModal(ui.gameoverModal);
+  hideModal(ui.congratsModal);
+  hideModal(ui.usernameModal);
+  showOverlay(null);
+  auth.mode = mode;
+  renderAuth();
+  showModal(auth.overlay);
+  if (mode === 'welcome') auth.primary.focus();
+  else auth.user.focus();
+}
+
+function logout() {
+  session = null;
+  persistSession();
+  registered = false;
+  userName = 'Player';
+  ui.playerName.textContent = userName;
+  highScore = 0;
+  ui.highscore.textContent = 0;
+  openAuthModal('login');
+}
+
+async function finishLogin(data, typedName) {
+  storeSession(data, typedName);
+  registered = true;
+
+  const prof = await fetchMyProfile();
+  userName = (prof && prof.username) || typedName;
+  session.username = userName;
+  persistSession();
+
+  localStorage.setItem(USER_KEY, userName);
+  ui.playerName.textContent = userName;
+  applyHighScore(prof ? prof.best_score : 0);
+  recordScore(userName, prof ? prof.best_score : 0);
+
+  if (!prof) setStatus('PROFIL BELUM ADA · jalankan supabase-auth-setup.sql', false);
+  startGame();
+  refreshBoard(false);
+}
+
+async function submitAuth() {
+  if (authBusy) return;
+  const mode = auth.mode;
+
+  if (mode === 'welcome') {
+    startGame();
+    return;
+  }
+
+  const u = auth.user.value.trim();
+  const p = auth.pass.value;
+  if (!USERNAME_RE.test(u)) return setAuthMsg('Username 3–12 karakter: huruf, angka, atau _ saja.');
+  if (p.length < PASSWORD_MIN) return setAuthMsg('Password minimal ' + PASSWORD_MIN + ' karakter.');
+
+  authBusy = true;
+  auth.primary.disabled = true;
+  setAuthMsg('Memproses…', true);
+  try {
+    // Username diubah jadi email internal; pemain tidak pernah melihat/mengisi email
+    const email = u.toLowerCase() + '@' + AUTH_EMAIL_DOMAIN;
+    let data;
+    if (mode === 'register') {
+      data = await authCall('/signup', { email, password: p, data: { username: u } });
+      if (!data || !data.access_token) {
+        const e = new Error('confirm');
+        e.code = 'confirm_required';
+        throw e;
+      }
+    } else {
+      data = await authCall('/token?grant_type=password', { email, password: p });
+    }
+    auth.pass.value = '';
+    await finishLogin(data, u);
+  } catch (err) {
+    setAuthMsg(authErrorText(err));
+  } finally {
+    authBusy = false;
+    auth.primary.disabled = false;
   }
 }
 
@@ -790,8 +1117,8 @@ function submitUsername() {
   // Nama langsung masuk leaderboard (skor terbaik lama dipertahankan, baru = 0)
   registered = true;
   recordScore(userName, 0);
+  applyHighScore(0);
   renderBoard();
-  submitRemote(userName, 0);
   startGame();
 }
 
@@ -1237,7 +1564,7 @@ function updateHud() {
 
   if (score > highScore) {
     highScore = score;
-    localStorage.setItem(HIGH_SCORE_KEY, String(highScore));
+    localStorage.setItem(highKey(), String(highScore));
     ui.highscore.textContent = highScore;
   }
 
@@ -1250,7 +1577,7 @@ function gameOver(reason) {
   ui.finalScore.textContent = score;
   ui.gameoverReason.textContent = reason;
   ui.gameoverScore.textContent = score;
-  submitRemote(userName, score);
+  submitRemote(score);
   showOverlay(null);
   hideModal(ui.usernameModal);
   hideModal(ui.congratsModal);
@@ -1264,7 +1591,7 @@ function winGame() {
     'Selamat! Kamu menuntaskan seluruh arena rawa. Boyo jadi legenda!';
   ui.congratsScore.textContent =
     'SKOR AKHIR: ' + score + '  ·  HIGH SCORE: ' + highScore;
-  submitRemote(userName, score);
+  submitRemote(score);
   showOverlay(null);
   hideModal(ui.usernameModal);
   hideModal(ui.gameoverModal);
@@ -1305,6 +1632,8 @@ function loop() {
 }
 
 function startGame() {
+  if (ONLINE && !session) { openAuthModal('login'); return; }
+  if (auth) hideModal(auth.overlay);
   hideModal(ui.usernameModal);
   hideModal(ui.gameoverModal);
   hideModal(ui.congratsModal);
@@ -1373,7 +1702,8 @@ ui.startGameBtn.addEventListener('click', submitUsername);
 
 ui.changeUser.addEventListener('click', () => {
   ui.changeUser.blur();
-  openUsernameModal();
+  if (ONLINE) logout();          // keluar dari akun lalu tampilkan form masuk
+  else openUsernameModal();
 });
 
 ui.restartGameoverBtn.addEventListener('click', startGame);
@@ -1392,10 +1722,34 @@ if (ONLINE) {
   setStatus('MODE LOKAL · belum terhubung ke server', false);
 }
 if (ui.lives) ui.lives.textContent = livesText();
-state = 'login';
-showOverlay(null);
-showModal(ui.usernameModal);
-ui.usernameInput.focus();
+if (ONLINE) {
+  buildAuthModal();
+  session = loadSession();
+  if (session) {
+    // Sudah pernah login di perangkat ini: sambut kembali, tanpa mengetik ulang
+    userName = session.username;
+    registered = true;
+    ui.playerName.textContent = userName;
+    applyHighScore(0);
+    openAuthModal('welcome');
+    fetchMyProfile().then((prof) => {   // sinkronkan nama & skor terbaik dari server
+      if (prof && session) {
+        userName = prof.username;
+        session.username = userName;
+        persistSession();
+        ui.playerName.textContent = userName;
+        applyHighScore(prof.best_score);
+      }
+    });
+  } else {
+    openAuthModal('login');
+  }
+} else {
+  state = 'login';
+  showOverlay(null);
+  showModal(ui.usernameModal);
+  ui.usernameInput.focus();
+}
 Sound.mountButton();
 requestAnimationFrame(renderFrame);
 
