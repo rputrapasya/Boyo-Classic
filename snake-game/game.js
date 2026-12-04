@@ -10,9 +10,14 @@
 
 const COLS = 20;
 const ROWS = 20;
-const BASE_TICK = 140;   // ms per langkah di awal game
-const MIN_TICK = 60;     // ms per langkah maksimum
-const SPEED_STEP = 3;    // ms lebih cepat per 1 skor
+const BASE_TICK = 170;   // ms per langkah di awal game (makin besar = makin lambat)
+const MIN_TICK = 90;     // ms per langkah tercepat
+const SPEED_STEP = 2;    // ms lebih cepat per 1 skor
+
+// Makanan: bisa lebih dari satu, masing-masing punya batas waktu
+const MAX_FOODS = 3;            // maksimal makanan sekaligus di arena
+const FOOD_SECONDS = 5;         // lama tiap makanan bertahan (detik)
+const EXTRA_FOOD_CHANCE = 0.05; // peluang per langkah muncul makanan tambahan
 
 // Nyawa
 const START_LIVES = 3;
@@ -39,7 +44,8 @@ const DIRS = {
   right: { x: 1, y: 0 },
 };
 
-let snake, dir, dirQueue, food, score, state, deathCause;
+let snake, dir, dirQueue, foods, score, state, deathCause;
+let extraFoodChance = EXTRA_FOOD_CHANCE;
 let boot, bootCooldown, heart, heartCooldown, lives;
 let lastEvents = [];   // event pada langkah terakhir: 'fruit' | 'boot' | 'life' | 'heart'
 
@@ -59,12 +65,13 @@ function resetGame() {
   lives = START_LIVES;
   deathCause = '';
   lastEvents = [];
-  food = null;
+  foods = [];
   boot = null;
   heart = null;
   bootCooldown = randInt(BOOT_COOLDOWN_MIN, BOOT_COOLDOWN_MAX);
   heartCooldown = randInt(HEART_COOLDOWN_MIN, HEART_COOLDOWN_MAX);
-  food = spawnFood();
+  const first = spawnFood();
+  foods = first ? [first] : [];
 }
 
 function setDirection(d) {
@@ -81,7 +88,7 @@ function randomEmptyCell() {
   for (let y = 0; y < ROWS; y++) {
     for (let x = 0; x < COLS; x++) {
       if (snake.some(s => s.x === x && s.y === y)) continue;
-      if (food && food.x === x && food.y === y) continue;
+      if (foods.some(f => f.x === x && f.y === y)) continue;
       if (boot && boot.x === x && boot.y === y) continue;
       if (heart && heart.x === x && heart.y === y) continue;
       empty.push({ x, y });
@@ -90,8 +97,30 @@ function randomEmptyCell() {
   return empty.length ? empty[Math.floor(Math.random() * empty.length)] : null;
 }
 
+// Lama hidup makanan dalam jumlah langkah (setara FOOD_SECONDS pada kecepatan saat ini)
+function foodLife() {
+  return Math.max(8, Math.round(FOOD_SECONDS * 1000 / tickInterval()));
+}
+
 function spawnFood() {
-  return randomEmptyCell(); // null = papan penuh = menang
+  const cell = randomEmptyCell();
+  if (!cell) return null; // papan penuh
+  const life = foodLife();
+  return { x: cell.x, y: cell.y, life, maxLife: life };
+}
+
+// Kurangi durasi makanan, buang yang kedaluwarsa, lalu isi ulang
+function updateFoods() {
+  foods.forEach(f => { f.life--; });
+  foods = foods.filter(f => f.life > 0);
+
+  if (foods.length === 0) {
+    const f = spawnFood();         // selalu ada minimal 1 makanan
+    if (f) foods.push(f);
+  } else if (foods.length < MAX_FOODS && Math.random() < extraFoodChance) {
+    const f = spawnFood();         // kadang muncul makanan tambahan
+    if (f) foods.push(f);
+  }
 }
 
 function updateBoot() {
@@ -147,7 +176,8 @@ function step() {
     y: (snake[0].y + dir.y + ROWS) % ROWS,
   };
 
-  const eating = food && head.x === food.x && head.y === food.y;
+  const eatenIdx = foods.findIndex(f => f.x === head.x && f.y === head.y);
+  const eating = eatenIdx !== -1;
   // Ekor berpindah setiap langkah, jadi ekor saat ini aman diinjak kecuali sedang makan
   const body = eating ? snake : snake.slice(0, -1);
   if (body.some(s => s.x === head.x && s.y === head.y)) {
@@ -159,10 +189,14 @@ function step() {
   if (eating) {
     score++;
     lastEvents.push('fruit');
-    food = spawnFood();
-    if (!food) {
-      deathCause = 'full';
-      return 'dead'; // papan penuh: menang
+    foods.splice(eatenIdx, 1);
+    if (foods.length === 0) {
+      const f = spawnFood();
+      if (!f) {
+        deathCause = 'full';
+        return 'dead'; // papan penuh: menang
+      }
+      foods.push(f);
     }
   } else {
     snake.pop();
@@ -191,6 +225,7 @@ function step() {
 
   updateBoot();
   updateHeart();
+  updateFoods();
 
   return eating ? 'ate' : 'moved';
 }
@@ -221,32 +256,39 @@ function rankOf(list, name) {
 // ---------- Self-check (node game.js) vs browser ----------
 if (typeof window === 'undefined') {
   const assert = require('assert');
+  extraFoodChance = 0; // tes deterministik; makanan tambahan diuji terpisah
+
+  function setFood(x, y, life) {
+    foods = [{ x, y, life: life || 999, maxLife: life || 999 }];
+  }
 
   resetGame();
   assert.strictEqual(snake.length, 3, 'panjang awal ular = 3');
   assert.strictEqual(lives, START_LIVES, 'nyawa awal');
-  assert.ok(food && !snake.some(s => s.x === food.x && s.y === food.y), 'makanan tidak di badan ular');
+  assert.ok(foods.length === 1 && !snake.some(s => s.x === foods[0].x && s.y === foods[0].y),
+    'tepat 1 makanan awal, tidak di badan ular');
+  assert.strictEqual(foods[0].life, Math.round(FOOD_SECONDS * 1000 / tickInterval()), 'durasi makanan awal');
 
   setDirection(DIRS.left); // 180° dari right → harus ditolak
   step();
   assert.strictEqual(snake[0].x, 10, 'larangan putar 180°');
 
   resetGame();
-  food = { x: snake[0].x + 1, y: snake[0].y }; // makan di depan
+  setFood(snake[0].x + 1, snake[0].y); // makan di depan
   assert.strictEqual(step(), 'ate', 'makan = ate');
   assert.strictEqual(score, 1, 'skor +1');
   assert.strictEqual(snake.length, 4, 'ular bertambah panjang');
 
   // Tembus tembok
   resetGame();
-  food = { x: 99, y: 99 };
+  setFood(99, 99);
   for (let i = 0; i < COLS; i++) {
     assert.notStrictEqual(step(), 'dead', 'tembus tembok tidak boleh mati');
   }
   assert.strictEqual(snake[0].x, 9, 'wrap-around kanan kembali ke kolom awal');
 
   resetGame();
-  food = { x: 99, y: 99 };
+  setFood(99, 99);
   dir = DIRS.up;
   snake = [{ x: 5, y: 0 }, { x: 5, y: 1 }, { x: 5, y: 2 }];
   step();
@@ -254,7 +296,7 @@ if (typeof window === 'undefined') {
 
   // Sepatu spawn
   resetGame();
-  food = { x: 99, y: 99 };
+  setFood(99, 99);
   bootCooldown = 1;
   step();
   assert.ok(boot, 'sepatu spawn setelah cooldown habis');
@@ -262,7 +304,7 @@ if (typeof window === 'undefined') {
 
   // Makan sepatu: nyawa -1, game lanjut
   resetGame();
-  food = { x: 99, y: 99 };
+  setFood(99, 99);
   boot = { x: snake[0].x + 1, y: snake[0].y, life: 10 };
   assert.notStrictEqual(step(), 'dead', 'masih hidup jika nyawa tersisa');
   assert.strictEqual(lives, START_LIVES - 1, 'sepatu mengurangi 1 nyawa');
@@ -270,7 +312,7 @@ if (typeof window === 'undefined') {
 
   // Sepatu saat nyawa terakhir: game over
   resetGame();
-  food = { x: 99, y: 99 };
+  setFood(99, 99);
   lives = 1;
   boot = { x: snake[0].x + 1, y: snake[0].y, life: 10 };
   assert.strictEqual(step(), 'dead', 'nyawa habis = dead');
@@ -279,7 +321,7 @@ if (typeof window === 'undefined') {
 
   // Hati spawn langka & hanya jika nyawa belum penuh
   resetGame();
-  food = { x: 99, y: 99 };
+  setFood(99, 99);
   lives = 2;
   heartCooldown = 1;
   step();
@@ -287,7 +329,7 @@ if (typeof window === 'undefined') {
   assert.ok(!snake.some(s => s.x === heart.x && s.y === heart.y), 'hati tidak di badan ular');
 
   resetGame();
-  food = { x: 99, y: 99 };
+  setFood(99, 99);
   lives = MAX_LIVES;
   heartCooldown = 1;
   step();
@@ -295,7 +337,7 @@ if (typeof window === 'undefined') {
 
   // Makan hati: nyawa +1, maksimum MAX_LIVES
   resetGame();
-  food = { x: 99, y: 99 };
+  setFood(99, 99);
   lives = 2;
   heart = { x: snake[0].x + 1, y: snake[0].y, life: 10 };
   step();
@@ -303,33 +345,71 @@ if (typeof window === 'undefined') {
   assert.strictEqual(heart, null, 'hati hilang setelah dimakan');
 
   resetGame();
-  food = { x: 99, y: 99 };
+  setFood(99, 99);
   lives = MAX_LIVES;
   heart = { x: snake[0].x + 1, y: snake[0].y, life: 10 };
   step();
   assert.strictEqual(lives, MAX_LIVES, 'nyawa tidak melebihi maksimum');
 
+  // Makanan ganda dengan durasi
+  extraFoodChance = 1; // paksa makanan tambahan tiap langkah
+  resetGame();
+  setFood(99, 99);
+  for (let i = 0; i < 8; i++) {
+    step();
+    assert.ok(foods.length >= 1 && foods.length <= MAX_FOODS, 'jumlah makanan 1..MAX_FOODS');
+    const keys = new Set(foods.map(f => f.x + ',' + f.y));
+    assert.strictEqual(keys.size, foods.length, 'tidak ada makanan di sel yang sama');
+    assert.ok(foods.every(f => !snake.some(s => s.x === f.x && s.y === f.y)), 'makanan tidak di badan ular');
+  }
+  extraFoodChance = 0;
+
+  // Makanan kedaluwarsa lalu diganti di tempat lain
+  resetGame();
+  foods = [{ x: 99, y: 99, life: 1, maxLife: 5 }];
+  step();
+  assert.strictEqual(foods.length, 1, 'selalu ada minimal 1 makanan');
+  assert.notStrictEqual(foods[0].x, 99, 'makanan kedaluwarsa diganti yang baru');
+
+  // Memakan satu dari beberapa makanan
+  resetGame();
+  foods = [
+    { x: snake[0].x + 1, y: snake[0].y, life: 99, maxLife: 99 },
+    { x: 99, y: 99, life: 99, maxLife: 99 },
+  ];
+  assert.strictEqual(step(), 'ate', 'makan salah satu makanan');
+  assert.strictEqual(score, 1, 'skor +1');
+  assert.strictEqual(foods.length, 1, 'makanan lain tetap ada');
+  assert.strictEqual(foods[0].x, 99, 'yang tersisa adalah makanan lain');
+
+  // Memakan makanan terakhir: langsung muncul yang baru
+  resetGame();
+  setFood(snake[0].x + 1, snake[0].y);
+  step();
+  assert.strictEqual(foods.length, 1, 'makanan baru muncul setelah yang terakhir dimakan');
+  assert.ok(!snake.some(s => s.x === foods[0].x && s.y === foods[0].y), 'makanan baru tidak di badan ular');
+
   // Event suara
   resetGame();
-  food = { x: snake[0].x + 1, y: snake[0].y };
+  setFood(snake[0].x + 1, snake[0].y);
   step();
   assert.deepStrictEqual(lastEvents, ['fruit'], 'event makan buah');
 
   resetGame();
-  food = { x: 99, y: 99 };
+  setFood(99, 99);
   boot = { x: snake[0].x + 1, y: snake[0].y, life: 10 };
   step();
   assert.deepStrictEqual(lastEvents, ['boot', 'life'], 'event sepatu + nyawa berkurang');
 
   resetGame();
-  food = { x: 99, y: 99 };
+  setFood(99, 99);
   lives = 2;
   heart = { x: snake[0].x + 1, y: snake[0].y, life: 10 };
   step();
   assert.deepStrictEqual(lastEvents, ['heart'], 'event makan hati');
 
   resetGame();
-  food = { x: 99, y: 99 };
+  setFood(99, 99);
   step();
   assert.deepStrictEqual(lastEvents, [], 'tidak ada event saat jalan biasa');
 
@@ -349,7 +429,7 @@ if (typeof window === 'undefined') {
 
   // Tabrak badan sendiri
   resetGame();
-  food = { x: 99, y: 99 }; // dummy di luar papan
+  setFood(99, 99); // dummy di luar papan
   // U-shape: kepala (5,5) gerak up akan menabrak segmen ke-4, bukan ekor
   snake = [{ x: 5, y: 5 }, { x: 6, y: 5 }, { x: 6, y: 4 }, { x: 5, y: 4 }, { x: 4, y: 4 }];
   dir = DIRS.up;
@@ -399,8 +479,8 @@ const BOARD_KEY = 'boyoClassicLeaderboard';
 // ---------- Leaderboard online (Supabase) ----------
 // Isi dua nilai ini setelah membuat project Supabase (lihat panduan).
 // Selama masih kosong, game memakai leaderboard lokal seperti sebelumnya.
-const SUPABASE_URL = 'https://kpepurhqrnqpgjyujtnl.supabase.co';
-const SUPABASE_KEY = 'sb_publishable_6lqcbPNPRIh4FtGLdS0h6g_uVkXJFIY';
+const SUPABASE_URL = 'https://kpepurhqrnqpgjyujtnl.supabase.co';   // contoh: 'https://abcdxyzcompany.supabase.co'
+const SUPABASE_KEY = 'sb_publishable_6lqcbPNPRIh4FtGLdS0h6g_uVkXJFIY';   // publishable key, contoh: 'sb_publishable_...'
 const ONLINE = !!(SUPABASE_URL && SUPABASE_KEY);
 const BOARD_FETCH_LIMIT = 50;   // jumlah baris yang diambil dari server
 const REFRESH_MS = 15000;       // perbarui leaderboard tiap 15 detik
@@ -894,6 +974,17 @@ function drawFruit(cellX, cellY, now) {
   drawSprite(FRUIT_SPRITE, FRUIT_PAL, cx, cy + bob);
 }
 
+// Bar durasi kecil di bawah makanan: hijau -> kuning -> merah
+function drawFoodTimer(f, ratio) {
+  const w = 14;
+  const x = Math.round(f.x * CELL + CELL / 2 - w / 2);
+  const y = Math.round(f.y * CELL + CELL / 2 + 8);
+  ctx.fillStyle = 'rgba(0, 0, 0, 0.55)';
+  ctx.fillRect(x - 1, y - 1, w + 2, 4);
+  ctx.fillStyle = ratio > 0.5 ? '#3dff7a' : ratio > 0.25 ? '#ffd34d' : '#ff2b45';
+  ctx.fillRect(x, y, Math.max(1, Math.round(w * ratio)), 2);
+}
+
 function drawBoot(cx, cy) {
   drawSprite(BOOT_SPRITE, BOOT_PAL, cx, cy);
 }
@@ -1106,7 +1197,12 @@ function render() {
   }
 
   const now = performance.now();
-  if (food) drawFruit(food.x, food.y, now);
+  foods.forEach((f) => {
+    const ratio = f.life / f.maxLife;
+    if (ratio <= 0.25 && Math.floor(now / 150) % 2 !== 0) return; // berkedip saat hampir habis
+    drawFruit(f.x, f.y, now);
+    drawFoodTimer(f, ratio);
+  });
 
   if (boot && blinkVisible(boot.life, now)) {
     drawBoot(boot.x * CELL + CELL / 2, boot.y * CELL + CELL / 2);
@@ -1236,6 +1332,7 @@ function togglePause() {
 
 const KEY_DIRS = {
   ArrowUp: DIRS.up, ArrowDown: DIRS.down, ArrowLeft: DIRS.left, ArrowRight: DIRS.right,
+  w: DIRS.up, s: DIRS.down, a: DIRS.left, d: DIRS.right,   // WASD
 };
 
 document.addEventListener('pointerdown', () => Sound.unlock());
@@ -1244,16 +1341,21 @@ document.addEventListener('keydown', (e) => {
   Sound.unlock();
   const tag = e.target && e.target.tagName;
   if (tag === 'INPUT' || tag === 'TEXTAREA') return; // biarkan mengetik
+  if (e.ctrlKey || e.metaKey || e.altKey) return;    // jangan ganggu pintasan browser (Ctrl+S, dll.)
 
-  if (e.key in KEY_DIRS || e.key === ' ') e.preventDefault(); // cegah scroll halaman
+  // Huruf dinormalkan ke huruf kecil supaya W/A/S/D dan Caps Lock tetap bekerja
+  const key = e.key.length === 1 ? e.key.toLowerCase() : e.key;
+  const isDir = Object.prototype.hasOwnProperty.call(KEY_DIRS, key);
 
-  if (e.key in KEY_DIRS) {
-    if (state === 'playing') setDirection(KEY_DIRS[e.key]);
+  if (isDir || key === ' ') e.preventDefault(); // cegah scroll halaman
+
+  if (isDir) {
+    if (state === 'playing') setDirection(KEY_DIRS[key]);
     return;
   }
-  if (e.key === 'm' || e.key === 'M') { Sound.toggleMute(); return; }
-  if (e.key === ' ') togglePause();
-  if (e.key === 'Enter') {
+  if (key === 'm') { Sound.toggleMute(); return; }
+  if (key === ' ') togglePause();
+  if (key === 'Enter') {
     if (state === 'start' || state === 'paused' || state === 'gameover' || state === 'won') {
       startGame();
     }
