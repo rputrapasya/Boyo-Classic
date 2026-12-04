@@ -14,6 +14,24 @@ const BASE_TICK = 140;   // ms per langkah di awal game
 const MIN_TICK = 60;     // ms per langkah maksimum
 const SPEED_STEP = 3;    // ms lebih cepat per 1 skor
 
+// Nyawa
+const START_LIVES = 3;
+const MAX_LIVES = 5;
+
+// Sepatu: lebih sering muncul, tapi memotong 1 nyawa saat dimakan
+const BOOT_COOLDOWN_MIN = 15;  // langkah sebelum sepatu bisa muncul
+const BOOT_COOLDOWN_MAX = 35;
+const BOOT_LIFE = 40;          // langkah sepatu bertahan di arena
+
+// Hati: langka, menambah 1 nyawa saat dimakan
+const HEART_COOLDOWN_MIN = 70;
+const HEART_COOLDOWN_MAX = 130;
+const HEART_LIFE = 30;
+
+// Leaderboard
+const LB_MAX = 10;       // jumlah baris yang ditampilkan
+const NAME_MAX = 12;     // panjang nama maksimum
+
 const DIRS = {
   up:    { x: 0, y: -1 },
   down:  { x: 0, y: 1 },
@@ -22,9 +40,14 @@ const DIRS = {
 };
 
 let snake, dir, dirQueue, food, score, state, deathCause;
+let boot, bootCooldown, heart, heartCooldown, lives;
 
 function tickInterval() {
   return Math.max(MIN_TICK, BASE_TICK - score * SPEED_STEP);
+}
+
+function randInt(min, max) {
+  return min + Math.floor(Math.random() * (max - min + 1));
 }
 
 function resetGame() {
@@ -32,7 +55,13 @@ function resetGame() {
   dir = DIRS.right;
   dirQueue = [];
   score = 0;
+  lives = START_LIVES;
   deathCause = '';
+  food = null;
+  boot = null;
+  heart = null;
+  bootCooldown = randInt(BOOT_COOLDOWN_MIN, BOOT_COOLDOWN_MAX);
+  heartCooldown = randInt(HEART_COOLDOWN_MIN, HEART_COOLDOWN_MAX);
   food = spawnFood();
 }
 
@@ -44,15 +73,62 @@ function setDirection(d) {
   if (dirQueue.length < 2) dirQueue.push(d);
 }
 
-function spawnFood() {
+// Sel kosong: bukan badan ular, bukan makanan, bukan sepatu, bukan hati
+function randomEmptyCell() {
   const empty = [];
   for (let y = 0; y < ROWS; y++) {
     for (let x = 0; x < COLS; x++) {
-      if (!snake.some(s => s.x === x && s.y === y)) empty.push({ x, y });
+      if (snake.some(s => s.x === x && s.y === y)) continue;
+      if (food && food.x === x && food.y === y) continue;
+      if (boot && boot.x === x && boot.y === y) continue;
+      if (heart && heart.x === x && heart.y === y) continue;
+      empty.push({ x, y });
     }
   }
-  if (!empty.length) return null; // papan penuh = menang
-  return empty[Math.floor(Math.random() * empty.length)];
+  return empty.length ? empty[Math.floor(Math.random() * empty.length)] : null;
+}
+
+function spawnFood() {
+  return randomEmptyCell(); // null = papan penuh = menang
+}
+
+function updateBoot() {
+  if (boot) {
+    boot.life--;
+    if (boot.life <= 0) {        // hilang; cooldown diulang supaya bisa spawn lagi
+      boot = null;
+      bootCooldown = randInt(BOOT_COOLDOWN_MIN, BOOT_COOLDOWN_MAX);
+    }
+    return;
+  }
+  bootCooldown--;
+  if (bootCooldown <= 0) {
+    const cell = randomEmptyCell();
+    if (cell) boot = { x: cell.x, y: cell.y, life: BOOT_LIFE };
+    else bootCooldown = 5;
+  }
+}
+
+function updateHeart() {
+  if (heart) {
+    heart.life--;
+    if (heart.life <= 0) {
+      heart = null;
+      heartCooldown = randInt(HEART_COOLDOWN_MIN, HEART_COOLDOWN_MAX);
+    }
+    return;
+  }
+  heartCooldown--;
+  if (heartCooldown <= 0) {
+    // Hati hanya muncul jika nyawa belum penuh
+    if (lives >= MAX_LIVES) {
+      heartCooldown = 10;
+      return;
+    }
+    const cell = randomEmptyCell();
+    if (cell) heart = { x: cell.x, y: cell.y, life: HEART_LIFE };
+    else heartCooldown = 5;
+  }
 }
 
 // Kembalikan: 'moved' | 'ate' | 'dead'
@@ -61,12 +137,12 @@ function step() {
     const d = dirQueue.shift();
     if (!(d.x === -dir.x && d.y === -dir.y)) dir = d;
   }
-  const head = { x: snake[0].x + dir.x, y: snake[0].y + dir.y };
 
-  if (head.x < 0 || head.x >= COLS || head.y < 0 || head.y >= ROWS) {
-    deathCause = 'wall';
-    return 'dead';
-  }
+  // Tembus tembok: keluar di satu sisi, muncul dari sisi seberang
+  const head = {
+    x: (snake[0].x + dir.x + COLS) % COLS,
+    y: (snake[0].y + dir.y + ROWS) % ROWS,
+  };
 
   const eating = food && head.x === food.x && head.y === food.y;
   // Ekor berpindah setiap langkah, jadi ekor saat ini aman diinjak kecuali sedang makan
@@ -84,10 +160,56 @@ function step() {
       deathCause = 'full';
       return 'dead'; // papan penuh: menang
     }
-    return 'ate';
+  } else {
+    snake.pop();
   }
-  snake.pop();
-  return 'moved';
+
+  // Makan sepatu: nyawa -1
+  if (boot && head.x === boot.x && head.y === boot.y) {
+    boot = null;
+    bootCooldown = randInt(BOOT_COOLDOWN_MIN, BOOT_COOLDOWN_MAX);
+    lives--;
+    if (lives <= 0) {
+      lives = 0;
+      deathCause = 'boot';
+      return 'dead';
+    }
+  }
+
+  // Makan hati: nyawa +1 (maks MAX_LIVES)
+  if (heart && head.x === heart.x && head.y === heart.y) {
+    heart = null;
+    heartCooldown = randInt(HEART_COOLDOWN_MIN, HEART_COOLDOWN_MAX);
+    lives = Math.min(MAX_LIVES, lives + 1);
+  }
+
+  updateBoot();
+  updateHeart();
+
+  return eating ? 'ate' : 'moved';
+}
+
+// ---------- Leaderboard (murni, tanpa DOM / localStorage) ----------
+
+// Urut skor tertinggi dulu; skor sama diurutkan abjad supaya stabil
+function sortBoard(list) {
+  return list.slice().sort((a, b) =>
+    (b.score - a.score) || a.name.localeCompare(b.name));
+}
+
+// Simpan skor terbaik per nama (tidak peka huruf besar/kecil)
+function upsertScore(list, name, sc) {
+  const key = name.toLowerCase();
+  const out = list.map(e => ({ name: e.name, score: e.score }));
+  const found = out.find(e => e.name.toLowerCase() === key);
+  if (!found) out.push({ name, score: sc });
+  else if (sc > found.score) found.score = sc;
+  return sortBoard(out);
+}
+
+function rankOf(list, name) {
+  const key = name.toLowerCase();
+  return sortBoard(list).findIndex(e => e.name.toLowerCase() === key) + 1; // 0 = tidak ada
 }
 
 // ---------- Self-check (node game.js) vs browser ----------
@@ -96,6 +218,7 @@ if (typeof window === 'undefined') {
 
   resetGame();
   assert.strictEqual(snake.length, 3, 'panjang awal ular = 3');
+  assert.strictEqual(lives, START_LIVES, 'nyawa awal');
   assert.ok(food && !snake.some(s => s.x === food.x && s.y === food.y), 'makanan tidak di badan ular');
 
   setDirection(DIRS.left); // 180° dari right → harus ditolak
@@ -108,12 +231,93 @@ if (typeof window === 'undefined') {
   assert.strictEqual(score, 1, 'skor +1');
   assert.strictEqual(snake.length, 4, 'ular bertambah panjang');
 
+  // Tembus tembok
   resetGame();
-  let r = step();
-  while (r === 'moved' || r === 'ate') r = step(); // jalan terus sampai dinding
-  assert.strictEqual(r, 'dead', 'tabrak dinding = dead');
-  assert.strictEqual(deathCause, 'wall', 'penyebab kalah = dinding');
+  food = { x: 99, y: 99 };
+  for (let i = 0; i < COLS; i++) {
+    assert.notStrictEqual(step(), 'dead', 'tembus tembok tidak boleh mati');
+  }
+  assert.strictEqual(snake[0].x, 9, 'wrap-around kanan kembali ke kolom awal');
 
+  resetGame();
+  food = { x: 99, y: 99 };
+  dir = DIRS.up;
+  snake = [{ x: 5, y: 0 }, { x: 5, y: 1 }, { x: 5, y: 2 }];
+  step();
+  assert.strictEqual(snake[0].y, ROWS - 1, 'wrap-around atas muncul dari bawah');
+
+  // Sepatu spawn
+  resetGame();
+  food = { x: 99, y: 99 };
+  bootCooldown = 1;
+  step();
+  assert.ok(boot, 'sepatu spawn setelah cooldown habis');
+  assert.ok(!snake.some(s => s.x === boot.x && s.y === boot.y), 'sepatu tidak di badan ular');
+
+  // Makan sepatu: nyawa -1, game lanjut
+  resetGame();
+  food = { x: 99, y: 99 };
+  boot = { x: snake[0].x + 1, y: snake[0].y, life: 10 };
+  assert.notStrictEqual(step(), 'dead', 'masih hidup jika nyawa tersisa');
+  assert.strictEqual(lives, START_LIVES - 1, 'sepatu mengurangi 1 nyawa');
+  assert.strictEqual(boot, null, 'sepatu hilang setelah dimakan');
+
+  // Sepatu saat nyawa terakhir: game over
+  resetGame();
+  food = { x: 99, y: 99 };
+  lives = 1;
+  boot = { x: snake[0].x + 1, y: snake[0].y, life: 10 };
+  assert.strictEqual(step(), 'dead', 'nyawa habis = dead');
+  assert.strictEqual(deathCause, 'boot', 'penyebab kalah = sepatu');
+  assert.strictEqual(lives, 0, 'nyawa tidak negatif');
+
+  // Hati spawn langka & hanya jika nyawa belum penuh
+  resetGame();
+  food = { x: 99, y: 99 };
+  lives = 2;
+  heartCooldown = 1;
+  step();
+  assert.ok(heart, 'hati spawn setelah cooldown habis');
+  assert.ok(!snake.some(s => s.x === heart.x && s.y === heart.y), 'hati tidak di badan ular');
+
+  resetGame();
+  food = { x: 99, y: 99 };
+  lives = MAX_LIVES;
+  heartCooldown = 1;
+  step();
+  assert.ok(!heart, 'hati tidak spawn saat nyawa penuh');
+
+  // Makan hati: nyawa +1, maksimum MAX_LIVES
+  resetGame();
+  food = { x: 99, y: 99 };
+  lives = 2;
+  heart = { x: snake[0].x + 1, y: snake[0].y, life: 10 };
+  step();
+  assert.strictEqual(lives, 3, 'hati menambah 1 nyawa');
+  assert.strictEqual(heart, null, 'hati hilang setelah dimakan');
+
+  resetGame();
+  food = { x: 99, y: 99 };
+  lives = MAX_LIVES;
+  heart = { x: snake[0].x + 1, y: snake[0].y, life: 10 };
+  step();
+  assert.strictEqual(lives, MAX_LIVES, 'nyawa tidak melebihi maksimum');
+
+  // Leaderboard
+  let board = [];
+  board = upsertScore(board, 'Budi', 0);
+  assert.deepStrictEqual(board, [{ name: 'Budi', score: 0 }], 'nama baru langsung tampil dengan skor 0');
+  board = upsertScore(board, 'Ani', 12);
+  board = upsertScore(board, 'Citra', 7);
+  assert.deepStrictEqual(board.map(e => e.name), ['Ani', 'Citra', 'Budi'], 'urut skor tertinggi');
+  board = upsertScore(board, 'budi', 20); // nama sama (beda huruf besar), skor lebih tinggi
+  assert.strictEqual(board.length, 3, 'nama sama tidak diduplikasi');
+  assert.strictEqual(board[0].score, 20, 'skor terbaik diperbarui');
+  board = upsertScore(board, 'Budi', 5); // skor lebih rendah tidak menimpa
+  assert.strictEqual(board[0].score, 20, 'skor lebih rendah tidak menimpa');
+  assert.strictEqual(rankOf(board, 'Citra'), 3, 'peringkat benar');
+
+  // Tabrak badan sendiri
   resetGame();
   food = { x: 99, y: 99 }; // dummy di luar papan
   // U-shape: kepala (5,5) gerak up akan menabrak segmen ke-4, bukan ekor
@@ -138,6 +342,8 @@ const ui = {
   score: document.getElementById('score'),
   highscore: document.getElementById('highscore'),
   finalScore: document.getElementById('final-score'),
+  lives: document.getElementById('lives-display'),
+  leaderboard: document.getElementById('leaderboard-list'),
   start: document.getElementById('overlay-start'),
   pause: document.getElementById('overlay-pause'),
   gameover: document.getElementById('overlay-gameover'),
@@ -158,6 +364,7 @@ const ui = {
 
 const HIGH_SCORE_KEY = 'snakeClassicHighScore';
 const USER_KEY = 'boyoClassicUsername';
+const BOARD_KEY = 'boyoClassicLeaderboard';
 
 let highScore = Number(localStorage.getItem(HIGH_SCORE_KEY)) || 0;
 ui.highscore.textContent = highScore;
@@ -168,6 +375,80 @@ ui.usernameInput.value = localStorage.getItem(USER_KEY) || '';
 
 let loopStarted = false;
 let bgCanvas = null;
+
+// ---------- Leaderboard (localStorage + tampilan) ----------
+
+function loadBoard() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(BOARD_KEY) || '[]');
+    if (!Array.isArray(raw)) return [];
+    return raw
+      .filter(e => e && typeof e.name === 'string' && Number.isFinite(Number(e.score)))
+      .map(e => ({ name: e.name.slice(0, NAME_MAX), score: Number(e.score) }));
+  } catch (err) {
+    return [];
+  }
+}
+
+let board = sortBoard(loadBoard());
+
+function saveBoard() {
+  try {
+    localStorage.setItem(BOARD_KEY, JSON.stringify(board));
+  } catch (err) { /* penyimpanan penuh / diblokir: abaikan */ }
+}
+
+function makeRow(rank, name, sc, isMe) {
+  const li = document.createElement('li');
+  li.className = 'lb-row rank-' + rank;
+  if (isMe) li.style.outline = '1px solid rgba(255, 211, 77, 0.65)';
+  const r = document.createElement('span');
+  r.className = 'lb-rank';
+  r.textContent = rank;
+  const n = document.createElement('span');
+  n.className = 'lb-name';
+  n.textContent = name;
+  const s = document.createElement('span');
+  s.className = 'lb-score';
+  s.textContent = sc;
+  li.append(r, n, s);
+  return li;
+}
+
+function renderBoard() {
+  if (!ui.leaderboard) return;
+  ui.leaderboard.textContent = '';
+
+  if (!board.length) {
+    const li = document.createElement('li');
+    li.className = 'lb-row';
+    li.textContent = 'Belum ada pemain';
+    ui.leaderboard.appendChild(li);
+    return;
+  }
+
+  const meKey = userName.toLowerCase();
+  const top = board.slice(0, LB_MAX);
+  top.forEach((e, i) => {
+    ui.leaderboard.appendChild(makeRow(i + 1, e.name, e.score, e.name.toLowerCase() === meKey));
+  });
+
+  // Pemain aktif di luar top: tetap tampilkan dengan peringkat aslinya
+  const myRank = rankOf(board, userName);
+  if (myRank > LB_MAX) {
+    const me = board[myRank - 1];
+    ui.leaderboard.appendChild(makeRow(myRank, me.name, me.score, true));
+  }
+}
+
+// Catat skor pemain; simpan & gambar ulang hanya jika ada perubahan
+function recordScore(name, sc) {
+  const next = upsertScore(board, name, sc);
+  if (JSON.stringify(next) === JSON.stringify(board)) return;
+  board = next;
+  saveBoard();
+  renderBoard();
+}
 
 // ---------- Modal helpers ----------
 
@@ -186,12 +467,16 @@ function openUsernameModal() {
 }
 
 function submitUsername() {
-  const raw = ui.usernameInput.value.trim();
+  const raw = ui.usernameInput.value.trim().slice(0, NAME_MAX);
   userName = raw || 'Player';
   ui.usernameInput.value = userName;
   localStorage.setItem(USER_KEY, userName);
   ui.playerName.textContent = userName;
   hideModal(ui.usernameModal);
+
+  // Nama langsung masuk leaderboard (skor terbaik lama dipertahankan, baru = 0)
+  recordScore(userName, 0);
+  renderBoard();
   startGame();
 }
 
@@ -374,13 +659,19 @@ function drawFruit(cellX, cellY, now) {
   drawSprite(FRUIT_SPRITE, FRUIT_PAL, cx, cy + bob);
 }
 
-// siap dipakai pada tahap mekanik berikutnya
 function drawBoot(cx, cy) {
   drawSprite(BOOT_SPRITE, BOOT_PAL, cx, cy);
 }
 
-function drawHeart(cx, cy) {
-  drawSprite(HEART_SPRITE, HEART_PAL, cx, cy);
+function drawHeart(cx, cy, now) {
+  const wave = Math.sin(now / 1000 * 5);
+  const glow = 0.5 + 0.5 * wave;
+  const aura = ctx.createRadialGradient(cx, cy, 3, cx, cy, 15);
+  aura.addColorStop(0, 'rgba(255, 90, 120, ' + (0.25 + glow * 0.3).toFixed(3) + ')');
+  aura.addColorStop(1, 'rgba(255, 90, 120, 0)');
+  ctx.fillStyle = aura;
+  ctx.fillRect(cx - 16, cy - 16, 32, 32);
+  drawSprite(HEART_SPRITE, HEART_PAL, cx, cy + Math.round(wave));
 }
 
 // ---------- Renderer buaya "Boyo" ----------
@@ -420,6 +711,14 @@ function dirAngle(v) {
   if (v.y === 1) return Math.PI / 2;
   if (v.x === -1) return Math.PI;
   return 0;
+}
+
+// Selisih antar sel dengan memperhitungkan wrap-around
+// (1 langkah, bukan lompatan selebar papan)
+function wrapDelta(d, size) {
+  if (d > 1) return d - size;
+  if (d < -1) return d + size;
+  return d;
 }
 
 function drawCrocHead(cx, cy, vec) {
@@ -543,15 +842,25 @@ function drawSnake() {
       drawCrocHead(cx, cy, dir);
     } else if (i === n - 1) {
       const prev = snake[i - 1];
-      drawCrocTail(cx, cy, { x: seg.x - prev.x, y: seg.y - prev.y });
+      drawCrocTail(cx, cy, {
+        x: wrapDelta(seg.x - prev.x, COLS),
+        y: wrapDelta(seg.y - prev.y, ROWS),
+      });
     } else {
       const prev = snake[i - 1];
-      drawCrocBody(cx, cy, { x: prev.x - seg.x, y: prev.y - seg.y });
+      drawCrocBody(cx, cy, {
+        x: wrapDelta(prev.x - seg.x, COLS),
+        y: wrapDelta(prev.y - seg.y, ROWS),
+      });
     }
   }
 }
 
 // ---------- Render loop ----------
+
+function blinkVisible(life, now) {
+  return life > 10 || Math.floor(now / 150) % 2 === 0; // berkedip saat hampir hilang
+}
 
 function render() {
   if (bgCanvas) {
@@ -563,6 +872,14 @@ function render() {
 
   const now = performance.now();
   if (food) drawFruit(food.x, food.y, now);
+
+  if (boot && blinkVisible(boot.life, now)) {
+    drawBoot(boot.x * CELL + CELL / 2, boot.y * CELL + CELL / 2);
+  }
+  if (heart && blinkVisible(heart.life, now)) {
+    drawHeart(heart.x * CELL + CELL / 2, heart.y * CELL + CELL / 2, now);
+  }
+
   drawSnake();
 }
 
@@ -579,13 +896,22 @@ function showOverlay(which) {
   ui.gameover.classList.toggle('hidden', which !== 'gameover');
 }
 
+function livesText() {
+  return '❤️'.repeat(lives) + '🖤'.repeat(Math.max(0, MAX_LIVES - lives));
+}
+
 function updateHud() {
   ui.score.textContent = score;
+  if (ui.lives) ui.lives.textContent = livesText();
+
   if (score > highScore) {
     highScore = score;
     localStorage.setItem(HIGH_SCORE_KEY, String(highScore));
     ui.highscore.textContent = highScore;
   }
+
+  // Leaderboard ikut naik secara langsung saat skor bertambah
+  recordScore(userName, score);
 }
 
 function gameOver(reason) {
@@ -614,17 +940,15 @@ function winGame() {
 
 function tick() {
   const result = step();
+  updateHud();
   if (result === 'dead') {
-    updateHud();
     if (deathCause === 'full') {
       winGame();
-    } else if (deathCause === 'wall') {
-      gameOver('Menabrak tepi rawa!');
+    } else if (deathCause === 'boot') {
+      gameOver('Nyawa habis karena sepatu!');
     } else {
       gameOver('Menggigit badan sendiri!');
     }
-  } else {
-    updateHud();
   }
 }
 
@@ -706,6 +1030,8 @@ document.getElementById('restart-btn').addEventListener('click', startGame);
 
 buildBackground();
 resetGame();
+renderBoard();
+if (ui.lives) ui.lives.textContent = livesText();
 state = 'login';
 showOverlay(null);
 showModal(ui.usernameModal);
