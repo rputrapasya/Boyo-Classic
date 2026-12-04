@@ -41,6 +41,7 @@ const DIRS = {
 
 let snake, dir, dirQueue, food, score, state, deathCause;
 let boot, bootCooldown, heart, heartCooldown, lives;
+let lastEvents = [];   // event pada langkah terakhir: 'fruit' | 'boot' | 'life' | 'heart'
 
 function tickInterval() {
   return Math.max(MIN_TICK, BASE_TICK - score * SPEED_STEP);
@@ -57,6 +58,7 @@ function resetGame() {
   score = 0;
   lives = START_LIVES;
   deathCause = '';
+  lastEvents = [];
   food = null;
   boot = null;
   heart = null;
@@ -133,6 +135,7 @@ function updateHeart() {
 
 // Kembalikan: 'moved' | 'ate' | 'dead'
 function step() {
+  lastEvents = [];
   if (dirQueue.length) {
     const d = dirQueue.shift();
     if (!(d.x === -dir.x && d.y === -dir.y)) dir = d;
@@ -155,6 +158,7 @@ function step() {
   snake.unshift(head);
   if (eating) {
     score++;
+    lastEvents.push('fruit');
     food = spawnFood();
     if (!food) {
       deathCause = 'full';
@@ -169,6 +173,7 @@ function step() {
     boot = null;
     bootCooldown = randInt(BOOT_COOLDOWN_MIN, BOOT_COOLDOWN_MAX);
     lives--;
+    lastEvents.push('boot', 'life');
     if (lives <= 0) {
       lives = 0;
       deathCause = 'boot';
@@ -181,6 +186,7 @@ function step() {
     heart = null;
     heartCooldown = randInt(HEART_COOLDOWN_MIN, HEART_COOLDOWN_MAX);
     lives = Math.min(MAX_LIVES, lives + 1);
+    lastEvents.push('heart');
   }
 
   updateBoot();
@@ -303,6 +309,30 @@ if (typeof window === 'undefined') {
   step();
   assert.strictEqual(lives, MAX_LIVES, 'nyawa tidak melebihi maksimum');
 
+  // Event suara
+  resetGame();
+  food = { x: snake[0].x + 1, y: snake[0].y };
+  step();
+  assert.deepStrictEqual(lastEvents, ['fruit'], 'event makan buah');
+
+  resetGame();
+  food = { x: 99, y: 99 };
+  boot = { x: snake[0].x + 1, y: snake[0].y, life: 10 };
+  step();
+  assert.deepStrictEqual(lastEvents, ['boot', 'life'], 'event sepatu + nyawa berkurang');
+
+  resetGame();
+  food = { x: 99, y: 99 };
+  lives = 2;
+  heart = { x: snake[0].x + 1, y: snake[0].y, life: 10 };
+  step();
+  assert.deepStrictEqual(lastEvents, ['heart'], 'event makan hati');
+
+  resetGame();
+  food = { x: 99, y: 99 };
+  step();
+  assert.deepStrictEqual(lastEvents, [], 'tidak ada event saat jalan biasa');
+
   // Leaderboard
   let board = [];
   board = upsertScore(board, 'Budi', 0);
@@ -366,6 +396,15 @@ const HIGH_SCORE_KEY = 'snakeClassicHighScore';
 const USER_KEY = 'boyoClassicUsername';
 const BOARD_KEY = 'boyoClassicLeaderboard';
 
+// ---------- Leaderboard online (Supabase) ----------
+// Isi dua nilai ini setelah membuat project Supabase (lihat panduan).
+// Selama masih kosong, game memakai leaderboard lokal seperti sebelumnya.
+const SUPABASE_URL = '';   // contoh: 'https://abcdxyzcompany.supabase.co'
+const SUPABASE_KEY = '';   // publishable key, contoh: 'sb_publishable_...'
+const ONLINE = !!(SUPABASE_URL && SUPABASE_KEY);
+const BOARD_FETCH_LIMIT = 50;   // jumlah baris yang diambil dari server
+const REFRESH_MS = 15000;       // perbarui leaderboard tiap 15 detik
+
 let highScore = Number(localStorage.getItem(HIGH_SCORE_KEY)) || 0;
 ui.highscore.textContent = highScore;
 
@@ -375,6 +414,113 @@ ui.usernameInput.value = localStorage.getItem(USER_KEY) || '';
 
 let loopStarted = false;
 let bgCanvas = null;
+
+// ---------- Suara (Web Audio, dibuat dari kode — tanpa file eksternal) ----------
+
+const Sound = (function () {
+  const MUTE_KEY = 'boyoClassicMuted';
+  let ac = null;
+  let muted = localStorage.getItem(MUTE_KEY) === '1';
+  let offset = 0;
+  let btn = null;
+
+  // Browser hanya mengizinkan audio setelah interaksi pengguna
+  function ensure() {
+    if (!ac) {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return null;
+      try { ac = new AC(); } catch (err) { return null; }
+    }
+    if (ac.state === 'suspended') ac.resume();
+    return ac;
+  }
+
+  function tone(freq, start, dur, type, vol, freqEnd) {
+    const t0 = ac.currentTime + offset + start;
+    const osc = ac.createOscillator();
+    const g = ac.createGain();
+    osc.type = type;
+    osc.frequency.setValueAtTime(freq, t0);
+    if (freqEnd) osc.frequency.exponentialRampToValueAtTime(freqEnd, t0 + dur);
+    g.gain.setValueAtTime(0.0001, t0);
+    g.gain.exponentialRampToValueAtTime(vol, t0 + 0.01);
+    g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+    osc.connect(g);
+    g.connect(ac.destination);
+    osc.start(t0);
+    osc.stop(t0 + dur + 0.03);
+  }
+
+  const SFX = {
+    // makan buah: dua nada naik, ceria
+    fruit() {
+      tone(660, 0, 0.08, 'square', 0.10);
+      tone(990, 0.07, 0.12, 'square', 0.10);
+    },
+    // makan sepatu: bunyi berat "buk"
+    boot() {
+      tone(220, 0, 0.20, 'sawtooth', 0.20, 70);
+    },
+    // nyawa berkurang: nada turun
+    life() {
+      tone(440, 0.12, 0.42, 'triangle', 0.20, 110);
+    },
+    // makan hati: arpeggio naik
+    heart() {
+      [523, 659, 784, 1047].forEach((f, i) => tone(f, i * 0.08, 0.16, 'triangle', 0.16));
+    },
+    // kalah: nada turun sedih
+    gameover() {
+      [392, 330, 262, 196].forEach((f, i) => tone(f, i * 0.22, 0.30, 'sawtooth', 0.13, f * 0.9));
+      tone(98, 0.88, 0.60, 'sawtooth', 0.15, 60);
+    },
+    // menang: fanfare singkat
+    win() {
+      [523, 659, 784, 1047, 784, 1047].forEach((f, i) => tone(f, i * 0.11, 0.18, 'square', 0.10));
+    },
+  };
+
+  function play(name, delaySec) {
+    if (muted || !SFX[name]) return;
+    if (!ensure()) return;
+    offset = delaySec || 0;
+    try { SFX[name](); } catch (err) { /* abaikan error audio */ }
+    offset = 0;
+  }
+
+  function refreshButton() {
+    if (!btn) return;
+    btn.textContent = muted ? '🔇' : '🔊';
+    btn.setAttribute('aria-label', muted ? 'Suara mati' : 'Suara hidup');
+  }
+
+  function toggleMute() {
+    muted = !muted;
+    try { localStorage.setItem(MUTE_KEY, muted ? '1' : '0'); } catch (err) { /* abaikan */ }
+    refreshButton();
+    if (!muted) play('fruit');
+  }
+
+  // Tombol kecil di pojok kanan bawah (gaya inline agar tidak tertimpa gaya tombol global)
+  function mountButton() {
+    btn = document.createElement('button');
+    btn.type = 'button';
+    btn.title = 'Suara (tombol M)';
+    btn.style.cssText =
+      'position:fixed;right:14px;bottom:14px;z-index:1500;padding:6px 10px;' +
+      'font-size:18px;letter-spacing:0;text-transform:none;line-height:1;' +
+      'background:rgba(4,16,10,0.85);color:#d7ffe4;border:1px solid rgba(61,255,122,0.45);' +
+      'border-radius:6px;box-shadow:none;cursor:pointer;';
+    btn.addEventListener('click', () => {
+      btn.blur(); // supaya Spasi/Enter tidak menekan tombol ini lagi
+      toggleMute();
+    });
+    document.body.appendChild(btn);
+    refreshButton();
+  }
+
+  return { play, unlock: ensure, toggleMute, mountButton };
+})();
 
 // ---------- Leaderboard (localStorage + tampilan) ----------
 
@@ -450,6 +596,93 @@ function recordScore(name, sc) {
   renderBoard();
 }
 
+// ---------- Sinkronisasi leaderboard dengan server ----------
+
+let registered = false;     // true setelah pemain mengisi nama
+let refreshing = false;
+let statusEl = null;
+
+function setStatus(text, ok) {
+  if (!ui.leaderboard) return;
+  if (!statusEl) {
+    statusEl = document.createElement('div');
+    statusEl.style.cssText = 'margin-top:8px;font-size:10px;letter-spacing:1px;text-align:center;';
+    ui.leaderboard.insertAdjacentElement('afterend', statusEl);
+  }
+  statusEl.textContent = text;
+  statusEl.style.color = ok ? '#7fbf95' : '#ffb3bc';
+}
+
+function apiBase() {
+  return SUPABASE_URL.replace(/\/+$/, '') + '/rest/v1';
+}
+
+function supaHeaders(withJson) {
+  // Kunci baru (sb_publishable_...) hanya dikirim lewat header apikey.
+  const h = { apikey: SUPABASE_KEY };
+  // Kunci anon lama berbentuk JWT (eyJ...) juga dikirim sebagai Bearer.
+  if (SUPABASE_KEY.startsWith('eyJ')) h.Authorization = 'Bearer ' + SUPABASE_KEY;
+  if (withJson) h['Content-Type'] = 'application/json';
+  return h;
+}
+
+// Ambil leaderboard global. allowResync: kirim ulang skor lokal yang belum
+// sampai ke server (mis. saat tadi sedang offline).
+async function refreshBoard(allowResync) {
+  if (!ONLINE || refreshing) return;
+  refreshing = true;
+  try {
+    const url = apiBase() + '/scores?select=name,score&order=score.desc,name.asc&limit=' +
+      BOARD_FETCH_LIMIT;
+    const res = await fetch(url, { headers: supaHeaders(false) });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    const rows = await res.json();
+    if (!Array.isArray(rows)) throw new Error('format tidak dikenal');
+
+    let next = sortBoard(rows
+      .filter(e => e && typeof e.name === 'string' && Number.isFinite(Number(e.score)))
+      .map(e => ({ name: e.name.slice(0, NAME_MAX), score: Number(e.score) })));
+
+    // Skor pemain aktif yang belum terkirim tetap tampil
+    if (registered) {
+      const key = userName.toLowerCase();
+      const mine = board.find(e => e.name.toLowerCase() === key);
+      const remoteMine = next.find(e => e.name.toLowerCase() === key);
+      if (mine) next = upsertScore(next, userName, mine.score);
+      if (allowResync && state !== 'playing' && mine &&
+          (!remoteMine || mine.score > remoteMine.score)) {
+        submitRemote(userName, mine.score);
+      }
+    }
+
+    board = next;
+    saveBoard();
+    renderBoard();
+    setStatus('ONLINE · papan skor global', true);
+  } catch (err) {
+    setStatus('OFFLINE · memakai skor lokal', false);
+  } finally {
+    refreshing = false;
+  }
+}
+
+// Kirim skor ke server (server hanya menyimpan skor terbaik per nama)
+async function submitRemote(name, sc) {
+  if (!ONLINE) return;
+  try {
+    const res = await fetch(apiBase() + '/rpc/submit_score', {
+      method: 'POST',
+      headers: supaHeaders(true),
+      body: JSON.stringify({ p_name: name, p_score: sc }),
+      keepalive: true,
+    });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    refreshBoard(false);
+  } catch (err) {
+    setStatus('OFFLINE · skor akan dikirim ulang nanti', false);
+  }
+}
+
 // ---------- Modal helpers ----------
 
 function showModal(el) { el.classList.remove('hidden'); }
@@ -475,8 +708,10 @@ function submitUsername() {
   hideModal(ui.usernameModal);
 
   // Nama langsung masuk leaderboard (skor terbaik lama dipertahankan, baru = 0)
+  registered = true;
   recordScore(userName, 0);
   renderBoard();
+  submitRemote(userName, 0);
   startGame();
 }
 
@@ -919,6 +1154,7 @@ function gameOver(reason) {
   ui.finalScore.textContent = score;
   ui.gameoverReason.textContent = reason;
   ui.gameoverScore.textContent = score;
+  submitRemote(userName, score);
   showOverlay(null);
   hideModal(ui.usernameModal);
   hideModal(ui.congratsModal);
@@ -932,6 +1168,7 @@ function winGame() {
     'Selamat! Kamu menuntaskan seluruh arena rawa. Boyo jadi legenda!';
   ui.congratsScore.textContent =
     'SKOR AKHIR: ' + score + '  ·  HIGH SCORE: ' + highScore;
+  submitRemote(userName, score);
   showOverlay(null);
   hideModal(ui.usernameModal);
   hideModal(ui.gameoverModal);
@@ -941,12 +1178,23 @@ function winGame() {
 function tick() {
   const result = step();
   updateHud();
+
+  // Suara: buah / sepatu / nyawa berkurang / hati.
+  // Saat nyawa habis, suara "nyawa berkurang" diganti suara kalah.
+  lastEvents.forEach((ev) => {
+    if (result === 'dead' && ev === 'life') return;
+    Sound.play(ev);
+  });
+
   if (result === 'dead') {
     if (deathCause === 'full') {
+      Sound.play('win', 0.2);
       winGame();
     } else if (deathCause === 'boot') {
+      Sound.play('gameover', 0.2);
       gameOver('Nyawa habis karena sepatu!');
     } else {
+      Sound.play('gameover');
       gameOver('Menggigit badan sendiri!');
     }
   }
@@ -990,7 +1238,10 @@ const KEY_DIRS = {
   ArrowUp: DIRS.up, ArrowDown: DIRS.down, ArrowLeft: DIRS.left, ArrowRight: DIRS.right,
 };
 
+document.addEventListener('pointerdown', () => Sound.unlock());
+
 document.addEventListener('keydown', (e) => {
+  Sound.unlock();
   const tag = e.target && e.target.tagName;
   if (tag === 'INPUT' || tag === 'TEXTAREA') return; // biarkan mengetik
 
@@ -1000,6 +1251,7 @@ document.addEventListener('keydown', (e) => {
     if (state === 'playing') setDirection(KEY_DIRS[e.key]);
     return;
   }
+  if (e.key === 'm' || e.key === 'M') { Sound.toggleMute(); return; }
   if (e.key === ' ') togglePause();
   if (e.key === 'Enter') {
     if (state === 'start' || state === 'paused' || state === 'gameover' || state === 'won') {
@@ -1031,11 +1283,18 @@ document.getElementById('restart-btn').addEventListener('click', startGame);
 buildBackground();
 resetGame();
 renderBoard();
+if (ONLINE) {
+  refreshBoard(true);
+  setInterval(() => { if (!document.hidden) refreshBoard(true); }, REFRESH_MS);
+} else {
+  setStatus('MODE LOKAL · belum terhubung ke server', false);
+}
 if (ui.lives) ui.lives.textContent = livesText();
 state = 'login';
 showOverlay(null);
 showModal(ui.usernameModal);
 ui.usernameInput.focus();
+Sound.mountButton();
 requestAnimationFrame(renderFrame);
 
 } // end browser
